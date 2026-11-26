@@ -26,11 +26,8 @@ import (
 // when callers must distinguish a complete read from a truncated one.
 func ReadAll(r io.Reader, max int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, max+1))
-	if err != nil {
-		return nil, err
-	}
 	if int64(len(b)) > max {
-		return nil, fmt.Errorf("body exceeds %d byte limit", max)
+		return b, fmt.Errorf("body exceeds %d byte limit", max)
 	}
-	return b, nil
+	return b, err
 }

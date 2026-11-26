@@ -17,7 +17,6 @@ package remote
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +28,7 @@ import (
 	"github.com/google/go-containerregistry/internal/redact"
 	"github.com/google/go-containerregistry/internal/verify"
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/logs"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
@@ -168,12 +168,27 @@ func (f *fetcher) fetchManifest(ctx context.Context, ref name.Reference, accepta
 		return nil, nil, err
 	}
 
-	manifest, err := limit.ReadAll(resp.Body, manifestLimit)
-	if err != nil {
-		return nil, nil, err
+	declaredSize, sizeHeaderErr := declaredManifestSize(resp)
+	if sizeHeaderErr != nil {
+		sizeHeaderErr = fmt.Errorf("GET %s: %w", u.String(), sizeHeaderErr)
+		logs.Warn.Printf("%v", sizeHeaderErr)
+		return nil, nil, sizeHeaderErr
+	}
+	manifest, readErr := limit.ReadAll(resp.Body, manifestLimit)
+	size := int64(len(manifest))
+	sizeMismatch := declaredSize >= 0 && declaredSize != size
+	if sizeMismatch {
+		sizeErr := fmt.Errorf("GET %s: manifest size mismatch: Content-Length header declares %d bytes, but response body contains %d bytes", u.String(), declaredSize, size)
+		logs.Warn.Printf("%v", sizeErr)
+		if readErr != nil {
+			return nil, nil, fmt.Errorf("%w: %v", sizeErr, readErr)
+		}
+		return nil, nil, sizeErr
+	}
+	if readErr != nil {
+		return nil, nil, readErr
 	}
 
-	// Hash with the algorithm of the reference when pulling by digest.
 	dgst, byDigest := ref.(name.Digest)
 	algo := "sha256"
 	if byDigest {
@@ -183,24 +198,22 @@ func (f *fetcher) fetchManifest(ctx context.Context, ref name.Reference, accepta
 		}
 		algo = h.Algorithm
 	}
-	hasher, err := v1.Hasher(algo)
+	mediaType := types.MediaType(resp.Header.Get("Content-Type"))
+	verificationManifest := manifest
+	if mediaType == types.DockerManifestSchema1Signed {
+		canonicalManifest, canonicalErr := canonicalSchema1Manifest(manifest)
+		if canonicalErr != nil {
+			logs.Warn.Printf("Failed to canonicalize signed schema1 manifest for digest verification; hashing raw response body instead: %v", canonicalErr)
+		} else {
+			verificationManifest = canonicalManifest
+		}
+	}
+	digest, err := hashManifestBytes(algo, verificationManifest)
 	if err != nil {
 		return nil, nil, err
 	}
-	hasher.Write(manifest)
-	digest := v1.Hash{
-		Algorithm: algo,
-		Hex:       hex.EncodeToString(hasher.Sum(make([]byte, 0, hasher.Size()))),
-	}
-	size := int64(len(manifest))
 
-	mediaType := types.MediaType(resp.Header.Get("Content-Type"))
-	contentDigest, err := v1.NewHash(resp.Header.Get("Docker-Content-Digest"))
-	if err == nil && mediaType == types.DockerManifestSchema1Signed {
-		// If we can parse the digest from the header, and it's a signed schema 1
-		// manifest, let's use that for the digest to appease older registries.
-		digest = contentDigest
-	}
+	crossCheckContentDigestHeader(resp.Header.Get("Docker-Content-Digest"), u, verificationManifest, digest)
 
 	// Validate the digest matches what we asked for, if pulling by digest.
 	if byDigest {
@@ -225,14 +238,6 @@ func (f *fetcher) fetchManifest(ctx context.Context, ref name.Reference, accepta
 		}
 		annotations = mf.Annotations
 	}
-
-	// Do nothing for tags; I give up.
-	//
-	// We'd like to validate that the "Docker-Content-Digest" header matches what is returned by the registry,
-	// but so many registries implement this incorrectly that it's not worth checking.
-	//
-	// For reference:
-	// https://github.com/GoogleContainerTools/kaniko/issues/298
 
 	// Return all this info since we have to calculate it anyway.
 	desc := v1.Descriptor{

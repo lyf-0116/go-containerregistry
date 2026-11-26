@@ -66,8 +66,12 @@ func TestGetSchema1(t *testing.T) {
 		t.Fatalf("Get(%s) = %v", tag, err)
 	}
 
-	if desc.Digest.String() != fakeDigest {
-		t.Errorf("Descriptor.Digest = %q, expected %q", desc.Digest, fakeDigest)
+	bodyDigest, _, err := v1.SHA256(strings.NewReader("doesn't matter"))
+	if err != nil {
+		t.Fatalf("SHA256() = %v", err)
+	}
+	if desc.Digest != bodyDigest {
+		t.Errorf("Descriptor.Digest = %q, expected body digest %q", desc.Digest, bodyDigest)
 	}
 
 	want := `unsupported MediaType: "application/vnd.docker.distribution.manifest.v1+prettyjws", see https://github.com/google/go-containerregistry/issues/377`
