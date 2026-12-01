@@ -15,7 +15,6 @@
 package transport
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/internal/ipaddr"
 	"github.com/google/go-containerregistry/pkg/logs"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote/internal/authchallenge"
@@ -39,8 +39,24 @@ type Challenge struct {
 	// e.g. Bearer service="gcr.io",realm="https://auth.gcr.io/v36/tokenz"
 	Parameters map[string]string
 
-	// Whether we had to use http to complete the Ping.
+	// Whether the ping's initial request used plaintext http. The scheme is
+	// selected by Ping from the registry configuration (name.Insecure and the
+	// localhost/private heuristics in name.Registry), never from the URL a
+	// redirect landed on: an https->http downgrade is rejected by
+	// pingCheckRedirect, so a single redirect cannot flip this conclusion.
 	Insecure bool
+}
+
+// TransportScheme returns the URL scheme ("http" or "https") that the
+// registry and its authentication flows should use, following the ping
+// conclusion. It is the single source of truth consumed by schemeTransport
+// and bearerTransport, so the realm/token path does not re-derive the scheme
+// from the challenge (or from a redirected request URL) a second time.
+func (c *Challenge) TransportScheme() string {
+	if c.Insecure {
+		return "http"
+	}
+	return "https"
 }
 
 // Ping does a GET /v2/ against the registry and returns the response.
@@ -59,7 +75,7 @@ func Ping(ctx context.Context, reg name.Registry, t http.RoundTripper) (*Challen
 }
 
 func pingSingle(ctx context.Context, reg name.Registry, t http.RoundTripper, scheme string) (*Challenge, error) {
-	client := http.Client{Transport: t}
+	client := http.Client{Transport: t, CheckRedirect: pingCheckRedirect}
 	url := fmt.Sprintf("%s://%s/v2/", scheme, reg.RegistryStr())
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
@@ -76,10 +92,13 @@ func pingSingle(ctx context.Context, reg name.Registry, t http.RoundTripper, sch
 		resp.Body.Close()
 	}()
 
-	// If resp.Request is set, we may have followed a redirect,
-	// so we want to prefer resp.Request.URL.Scheme (if it's set)
-	// falling back to the original request's scheme.
-	insecure := cmp.Or(resp.Request, req).URL.Scheme == "http"
+	// Trust only the scheme we initially requested, which is chosen from the
+	// registry configuration above. Inferring insecurity from resp.Request's
+	// URL would let an https->http redirect pin the whole session to
+	// plaintext: schemeTransport rewrites every later registry request to
+	// that scheme, carrying bearer tokens and Basic credentials in the
+	// clear. Such downgrade redirects are rejected by pingCheckRedirect.
+	insecure := scheme == "http"
 
 	switch resp.StatusCode {
 	case http.StatusOK:
@@ -105,6 +124,35 @@ func pingSingle(ctx context.Context, reg name.Registry, t http.RoundTripper, sch
 	default:
 		return nil, CheckError(resp, http.StatusOK, http.StatusUnauthorized)
 	}
+}
+
+// pingCheckRedirect is the redirect policy for the ping client. The ping
+// result pins the scheme used by every later request to the registry, so the
+// default redirect policy is not strict enough:
+//
+//   - An https ping must never follow a redirect onto http. Otherwise the
+//     redirect's final scheme would mark the challenge insecure and
+//     schemeTransport would rewrite all subsequent requests (bearer tokens
+//     and Basic credentials included) to plaintext.
+//   - Mirroring the data-plane clients' checkRedirectSSRF, redirects that
+//     cross hosts to a private/link-local IP literal are rejected to prevent
+//     SSRF against internal services or the cloud metadata endpoint.
+//     Same-host redirects are always allowed so loopback registries and
+//     local test servers keep working.
+func pingCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after 10 redirects")
+	}
+	origin := via[0].URL
+	if origin.Scheme == "https" && req.URL.Scheme == "http" {
+		return fmt.Errorf("refusing to follow ping redirect from https to http target %q: the registry connection must not be downgraded to plaintext by a redirect", req.URL)
+	}
+	origHost := origin.Hostname()
+	destHost := req.URL.Hostname()
+	if destHost != origHost && ipaddr.IsPrivateOrLinkLocal(destHost) {
+		return fmt.Errorf("ping redirect from %q to private/link-local host %q denied", origHost, destHost)
+	}
+	return nil
 }
 
 // Based on the golang happy eyeballs dialParallel impl in net/dial.go.

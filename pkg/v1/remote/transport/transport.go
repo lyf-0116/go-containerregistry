@@ -69,10 +69,10 @@ func NewWithContext(ctx context.Context, reg name.Registry, auth authn.Authentic
 		t = NewUserAgent(t, "")
 	}
 
-	scheme := "https"
-	if pr.Insecure {
-		scheme = "http"
-	}
+	// The scheme follows the ping conclusion (initial request + registry
+	// configuration); both schemeTransport and the bearer transport consume
+	// the same value via Challenge.TransportScheme.
+	scheme := pr.TransportScheme()
 
 	// Wrap t in a transport that selects the appropriate scheme based on the ping response.
 	t = &schemeTransport{

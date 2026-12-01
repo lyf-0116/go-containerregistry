@@ -95,10 +95,6 @@ func fromChallenge(reg name.Registry, auth authn.Authenticator, t http.RoundTrip
 		return nil, fmt.Errorf("invalid realm in www-authenticate: %w", err)
 	}
 	service := pr.Parameters["service"]
-	scheme := "https"
-	if pr.Insecure {
-		scheme = "http"
-	}
 	return &bearerTransport{
 		inner:    t,
 		basic:    auth,
@@ -106,7 +102,9 @@ func fromChallenge(reg name.Registry, auth authn.Authenticator, t http.RoundTrip
 		registry: reg,
 		service:  service,
 		scopes:   scopes,
-		scheme:   scheme,
+		// Follow the ping conclusion instead of re-deriving the scheme from
+		// pr.Insecure a second time.
+		scheme: pr.TransportScheme(),
 	}, nil
 }
 
